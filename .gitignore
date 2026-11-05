@@ -16,3 +16,6 @@ Thumbs.db
 # Temp
 *.log
 task_plan.md
+
+# 浏览器加载/打包扩展时自动生成的元数据
+_metadata/

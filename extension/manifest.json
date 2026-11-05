@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "超星课件下载助手",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "description": "一键下载超星课程资料，多选批量下载，绕过限制获取原始文件",
   "author": "CX Downloader",
   "icons": {
@@ -18,12 +18,20 @@
       "128": "icons/icon128.png"
     }
   },
-  "permissions": ["downloads"],
+  "permissions": ["downloads", "declarativeNetRequest"],
   "host_permissions": [
     "*://*.chaoxing.com/*",
     "*://*.cldisk.com/*",
+    "*://*.ananas.chaoxing.com/*",
     "*://*.fanya.chaoxing.com/*"
   ],
+  "declarative_net_request": {
+    "rule_resources": [{
+      "id": "cldisk_referer",
+      "enabled": true,
+      "path": "rules.json"
+    }]
+  },
   "content_scripts": [{
     "matches": [
       "*://*.chaoxing.com/*"

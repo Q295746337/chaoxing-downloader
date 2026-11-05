@@ -1,6 +1,10 @@
 // ================================================================
-// 超星课件下载助手 v7.0 — Content Script
-// 全页面兼容（资料页 + 课程学习页），复选框修复，按 objectId 去重
+// 超星课件下载助手 v7.1 — Content Script
+// 全页面兼容（新版 dataBody_td 资料页 + 旧版资料页 + 课程学习页）
+// 关键修复：
+//   * 适配 2026 新版资料页 DOM：<ul class="dataBody_td" type id dataName objectId>
+//   * 课程页扫描扩展为任意带 data="{…objectid…}" JSON 的元素
+//   * 文件名/解码/视频过滤加固
 // ================================================================
 (function () {
   'use strict';
@@ -15,114 +19,145 @@
   // ====== 辅助 ======
   function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
   function $(id) { return document.getElementById(id); }
+  function safeDecode(s) {
+    try { return decodeURIComponent(s || '').replace(/\+/g, ' '); } catch (e) { return s || ''; }
+  }
+  function isVideoType(t) {
+    t = (t || '').toLowerCase();
+    return ['mp4', 'mp3', 'm4a', 'flv', 'wmv', 'mov', 'avi', 'wav', 'mkv', 'webm', 'aac', 'ogg', 'm4v'].indexOf(t) > -1;
+  }
 
   // ====== 提取参数 ======
   function extractParams(p) {
     document.querySelectorAll('input[type="hidden"]').forEach(function (inp) {
       var id = (inp.id || inp.name || '').toLowerCase();
-      if (id === 'courseid' || id === 'course_id') p.cid = inp.value;
-      if (id === 'classid' || id === 'clazzid') p.cl = inp.value;
-      if (id === 'cpi') p.cpi = inp.value;
-      if (id === 'coursename') courseName = inp.value;
+      if (id === 'courseid' || id === 'course_id') p.cid = p.cid || inp.value;
+      if (id === 'classid' || id === 'clazzid') p.cl = p.cl || inp.value;
+      if (id === 'cpi') p.cpi = p.cpi || inp.value;
+      if (id === 'coursename') courseName = courseName || inp.value;
+      if (id === 'enc') p.enc = p.enc || inp.value;
+      if (id === 'userid' || id === 'uid') p.uid = p.uid || inp.value;
     });
-    // 从 URL 提取
-    var um = location.href.match(/courseid[=:](\d+)/i); if (!p.cid && um) p.cid = um[1];
-    var cm = location.href.match(/clazzid[=:](\d+)/i); if (!p.cl && cm) p.cl = cm[1];
-    var pm = location.href.match(/cpi[=:](\d+)/i); if (!p.cpi && pm) p.cpi = pm[1];
+    var u = location.href;
+    var m;
+    if (!p.cid && (m = u.match(/courseid[=:](\d+)/i))) p.cid = m[1];
+    if (!p.cl && (m = u.match(/clazzid[=:](\d+)/i))) p.cl = m[1];
+    if (!p.cl && (m = u.match(/classid[=:](\d+)/i))) p.cl = m[1];
+    if (!p.cpi && (m = u.match(/[?&]cpi[=:](\d+)/i))) p.cpi = m[1];
+    if (!p.enc && (m = u.match(/[?&]enc=([^&#]+)/i))) p.enc = safeDecode(m[1]);
   }
 
-  // ====== 扫描：资料页（新版，无iframe） ======
+  // ====== 扫描：资料页（新版 2026 DOM） ======
   function scanDataPage() {
-    var nodes = document.querySelectorAll('li.dataBody_file[onclick*="toOpen"]');
-    if (!nodes.length) {
-      // 也试试 DT 元素（某些版本页面结构不同）
-      nodes = document.querySelectorAll('dt[onclick*="toOpen"]');
-    }
-    if (!nodes.length) return null;
-
-    var list = [], p = {}, seen = {};
+    var p = {};
     extractParams(p);
+    var list = [], seen = {};
 
-    for (var i = 0; i < nodes.length; i++) {
-      var oc = nodes[i].getAttribute('onclick').replace(/\n\s*/g, '');
-      // 兼容不同参数个数的 toOpen
-      var m = oc.match(/toOpen\('([^']*)','([^']*)',(\d+),'([^']*)','([^']*)'/);
-      if (!m) continue;
+    // (A) 新版：<ul/li class="dataBody_td" type="ext" id="dataId" dataName="name" objectId="32hex">
+    var rows = document.querySelectorAll('.dataBody_td[objectId], .dataBody_td[objectid], [class*="dataBody_td"][objectid], [class*="dataBody_td"][objectId]');
+    for (var i = 0; i < rows.length; i++) {
+      var el = rows[i];
+      var type = (el.getAttribute('type') || '').toLowerCase();
+      var oid = el.getAttribute('objectId') || el.getAttribute('objectid') || '';
+      var dataId = el.getAttribute('id') || '';
+      var name = safeDecode(el.getAttribute('dataName') || el.getAttribute('data-name') || '');
 
-      var oid = m[5], did = m[3];
-      var dedupKey = did + '_' + oid;
-      if (seen[dedupKey]) continue;
-      seen[dedupKey] = true;
-
-      // 检测 disabled 状态
-      var isDisabled = false;
-      var option = nodes[i].closest('[role="option"]');
-      if (option) {
-        isDisabled = !!option.querySelector('li.dataBody_disabled');
-      }
-      // 也检查兄弟/父级
-      if (!isDisabled) {
-        var li = nodes[i].closest('li') || nodes[i];
-        var parent = li.parentElement;
-        if (parent) {
-          isDisabled = !!parent.querySelector('.dataBody_disabled');
-        }
+      var titleEl = el.querySelector('.rename_title, [title]');
+      if (titleEl) {
+        var tt = titleEl.getAttribute('title');
+        if (tt) name = safeDecode(tt);
+        else if (titleEl.textContent && titleEl.textContent.trim()) name = titleEl.textContent.trim();
       }
 
-      // 跳过视频文件
-      var ft = (m[2] || '').toLowerCase();
-      if (ft === 'mp4' || ft === 'mp3' || ft === 'm4a' || ft === 'flv') continue;
+      if (type === 'afolder' || type === 'folder' || type === 'tch-courseware') continue; // 文件夹/章节链接
+      if (type === 'video' || isVideoType(type)) continue;
+      if (!oid && !dataId) continue;
 
-      list.push({
-        n: decodeURIComponent(m[1]).replace(/\+/g, ' '),
-        t: ft,
-        did: m[3],
-        oid: oid,
-        dis: isDisabled
-      });
+      if (!dataId) {
+        var a = el.querySelector('.operate_down a[href*="dataId"], a[href*="downloadData"]');
+        if (a) { var dm = (a.getAttribute('href') || '').match(/[?&]dataId=(\d+)/); if (dm) dataId = dm[1]; }
+      }
+
+      var key = (dataId || 'nodid') + '_' + oid;
+      if (seen[key]) continue;
+      seen[key] = true;
+
+      var isdown = el.getAttribute('isdown');
+      var hasDirect = !!el.querySelector('.operate_down a[href*="downloadData"]');
+      var isDisabled = !!el.querySelector('.dataBody_disabled');
+      var dis = (isdown === '0') ? true : (isdown === '1') ? false : (!hasDirect || isDisabled);
+      list.push({ n: name || 'file', t: type || 'pdf', did: dataId || '0', oid: oid, dis: dis });
+    }
+
+    if (list.length === 0) {
+      // (B) 旧版：li.dataBody_file[onclick*="toOpen"] / dt[onclick*="toOpen"]
+      var oldRows = document.querySelectorAll('[onclick*="toOpen"]');
+      for (var j = 0; j < oldRows.length; j++) {
+        var oc = (oldRows[j].getAttribute('onclick') || '').replace(/\n\s*/g, '');
+        var m = oc.match(/toOpen\s*\(\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*,\s*(\d+)\s*,\s*['"][^'"]*?['"]\s*,\s*['"]([^'"]*)['"]/);
+        if (!m) continue;
+        var ft = (m[2] || '').toLowerCase();
+        if (isVideoType(ft)) continue;
+        var did2 = m[3], oid2 = m[4];
+        var k2 = did2 + '_' + oid2;
+        if (seen[k2]) continue;
+        seen[k2] = true;
+        var opt = oldRows[j].closest('[role="option"], li, .dataBody_td');
+        var dis2 = !!(opt && opt.querySelector('.dataBody_disabled'));
+        list.push({ n: safeDecode(m[1]), t: ft, did: did2, oid: oid2, dis: dis2 });
+      }
     }
 
     return list.length > 0 ? { list: list, p: p } : null;
   }
 
-  // ====== 扫描：资料页（旧版，iframe） ======
+  // ====== 扫描：资料页（旧版 iframe） ======
   function scanDataPageLegacy() {
-    var ifr = document.querySelector('iframe[name="frame_content-zl"]');
+    var ifr = document.querySelector('iframe[name="frame_content-zl"], iframe[src*="stu-datalist"]');
     if (!ifr) return null;
     var doc;
     try { doc = ifr.contentDocument || ifr.contentWindow.document; } catch (_) { return null; }
     if (!doc) return null;
 
-    var nodes = doc.querySelectorAll('[onclick*="toOpen"]');
+    var nodes = doc.querySelectorAll('[onclick*="toOpen"], .dataBody_td[objectId], .dataBody_td[objectid]');
     if (!nodes.length) return null;
 
     var list = [], p = {}, seen = {};
+    extractParams(p);
     doc.querySelectorAll('input[type="hidden"]').forEach(function (inp) {
       var id = (inp.id || inp.name || '').toLowerCase();
-      if (id === 'courseid' || id === 'course_id') p.cid = inp.value;
-      if (id === 'classid' || id === 'clazzid') p.cl = inp.value;
-      if (id === 'cpi') p.cpi = inp.value;
+      if (id === 'courseid' || id === 'course_id') p.cid = p.cid || inp.value;
+      if (id === 'classid' || id === 'clazzid') p.cl = p.cl || inp.value;
+      if (id === 'cpi') p.cpi = p.cpi || inp.value;
     });
 
     for (var i = 0; i < nodes.length; i++) {
-      var oc = nodes[i].getAttribute('onclick').replace(/\n\s*/g, '');
-      var m = oc.match(/toOpen\('([^']*)','([^']*)',(\d+),'([^']*)','([^']*)'/);
-      if (!m) continue;
+      var el = nodes[i];
+      var type = (el.getAttribute('type') || '').toLowerCase();
+      var oid = el.getAttribute('objectId') || el.getAttribute('objectid') || '';
+      var dataId = el.getAttribute('id') || '';
+      var name = safeDecode(el.getAttribute('dataName') || el.getAttribute('data-name') || '');
 
-      // 跳过视频文件
-      var tt = (m[2] || '').toLowerCase();
-      if (tt === 'mp4' || tt === 'mp3' || tt === 'm4a' || tt === 'flv') continue;
+      if (!type || !oid) {
+        var oc = (el.getAttribute('onclick') || '').replace(/\n\s*/g, '');
+        var m = oc.match(/toOpen\s*\(\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*,\s*(\d+)\s*,\s*['"][^'"]*?['"]\s*,\s*['"]([^'"]*)['"]/);
+        if (!m) continue;
+        type = (m[2] || '').toLowerCase();
+        dataId = m[3]; oid = m[4]; name = safeDecode(m[1]);
+      }
 
-      var dedupKey = m[3] + '_' + m[5];
-      if (seen[dedupKey]) continue;
-      seen[dedupKey] = true;
-      var td = nodes[i].closest('[id]');
-      list.push({
-        n: decodeURIComponent(m[1]).replace(/\+/g, ' '),
-        t: tt,
-        did: m[3], oid: m[5],
-        dis: !!(td && td.querySelector('.dataBody_disabled'))
-      });
+      if (type === 'afolder' || type === 'folder' || type === 'tch-courseware') continue;
+      if (type === 'video' || isVideoType(type)) continue;
+      if (!oid) continue;
+
+      var key = (dataId || 'nodid') + '_' + oid;
+      if (seen[key]) continue;
+      seen[key] = true;
+
+      var td = el.closest('[id], li, .dataBody_td') || el.parentElement;
+      var isdown = el.getAttribute('isdown');
+      var dis = (isdown === '0') ? true : (isdown === '1') ? false : !!(td && td.querySelector('.dataBody_disabled'));
+      list.push({ n: name || 'file', t: type, did: dataId || '0', oid: oid, dis: dis });
     }
     return list.length > 0 ? { list: list, p: p } : null;
   }
@@ -135,36 +170,29 @@
 
     var list = [], seen = {};
 
-    // 进入主 iframe（knowledge/cards）
-    var mainIframe = document.querySelector('iframe[src*="knowledge/cards"], iframe[id="iframe"][src*="mooc-ans"]');
+    // 主框架
+    var mainIframe = document.querySelector('iframe[src*="knowledge/cards"], iframe[id="iframe"][src*="mooc-ans"], iframe[src*="nodedetailcontroller"]');
     var doc = null;
     if (mainIframe) {
       try { doc = mainIframe.contentDocument || mainIframe.contentWindow.document; } catch (_) {}
     }
 
-    // 从主 iframe 找课件资源
-    if (doc) {
-      findCoursewareInDoc(doc, list, seen, p, mainIframe);
-    }
+    if (doc) findCoursewareInDoc(doc, list, seen, p);
 
-    // 如果主 iframe 没内容，扫描所有同源 iframe
     if (list.length === 0) {
+      // 扫描所有同源 iframe
       var allFrames = document.querySelectorAll('iframe');
       for (var f = 0; f < allFrames.length && list.length === 0; f++) {
         try {
           var fdoc = allFrames[f].contentDocument || allFrames[f].contentWindow.document;
-          if (fdoc) findCoursewareInDoc(fdoc, list, seen, p, allFrames[f]);
+          if (fdoc) findCoursewareInDoc(fdoc, list, seen, p);
         } catch (_) {}
       }
     }
 
-    // 获取章节名
     var chapterName = extractChapterName();
-
-    // 对每个文件附上章节名（仅当文件没有自带名字时）
     for (var i = 0; i < list.length; i++) {
       if (chapterName) list[i].chapter = chapterName;
-      // 只在文件名为空或为占位符时用章节名
       if ((!list[i].n || list[i].n.indexOf('课件_') === 0) && chapterName) {
         list[i].n = chapterName + (list[i].t ? '.' + list[i].t : '');
       }
@@ -173,125 +201,72 @@
     return list.length > 0 ? { list: list, p: p } : null;
   }
 
-  // 在文档中查找课件 iframe（带 objectid 或 data JSON）
-  function findCoursewareInDoc(doc, list, seen, p, parentIframe) {
+  // 在文档中查找课件（带 objectid 属性或 data JSON 的任意元素）
+  function findCoursewareInDoc(doc, list, seen, p) {
     if (!doc) return;
-    var frames = doc.querySelectorAll('iframe[objectid], iframe[data*="objectid"]');
-    if (!frames.length) frames = doc.querySelectorAll('iframe');
+    var frames = doc.querySelectorAll('[objectid], [objectId], [data*="objectid"], [data*="objectId"]');
+    if (!frames.length) frames = doc.querySelectorAll('iframe, embed');
 
     for (var j = 0; j < frames.length; j++) {
       var f = frames[j];
-      var oid = f.getAttribute('objectid') || '';
+      var oid = f.getAttribute('objectid') || f.getAttribute('objectId') || '';
       var dataStr = f.getAttribute('data') || '';
 
-      // 从 data JSON 提取信息
-      if (!oid && dataStr) {
-        try {
-          var dataObj = JSON.parse(dataStr);
-          oid = dataObj.objectid || dataObj.objectId || '';
-        } catch (_) {}
+      var n = '', type = '', src = f.src || f.getAttribute('src') || '';
+
+      if (dataStr) {
+        var d = tryParseData(dataStr);
+        if (d) {
+          oid = oid || d.objectid || d.objectId || '';
+          n = d.name || d.title || d.filename || '';
+          type = (d.type || '').replace(/^\./, '').toLowerCase();
+        }
       }
 
+      if (!oid) {
+        var om = dataStr.match(/objectid["']?\s*[:=]\s*["']([a-f0-9]{32})/i) || src.match(/objectid=([a-f0-9]{32})/i);
+        if (om) oid = om[1];
+      }
       if (!oid) continue;
       if (seen[oid]) continue;
       seen[oid] = true;
 
-      // 从 data JSON 或 src 提取文件信息
-      var name = '', type = '', src = f.src || '', extParam = '';
-
-      if (dataStr) {
-        try {
-          var d = JSON.parse(dataStr);
-          name = d.name || d.title || '';
-          type = (d.type || '').replace(/^\./, '').toLowerCase();
-        } catch (_) {}
-      }
-
-      // 跳过视频文件（视频下载已禁用）
-      if (type === 'mp4' || type === 'mp3' || type === 'm4a' || type === 'flv') continue;
+      // 跳过视频
+      if (type === 'video' || isVideoType(type)) continue;
       if (!type && (src.indexOf('/video/') > -1 || src.indexOf('/modules/video/') > -1)) continue;
 
-      // 从 src 推断类型
-      if (!type) {
-        if (src.indexOf('/pdf/') > -1) type = 'pdf';
+      if (!type && src.indexOf('/pdf/') > -1) type = 'pdf';
+      if (!n) n = '课件_' + (list.length + 1);
+      if (type && n.toLowerCase().indexOf('.' + type) === -1) n = n + '.' + type;
+
+      // ext 参数（来自 screen/file 或 screen/v2/file iframe）
+      var extParam = '';
+      var se = doc.querySelectorAll('iframe[src*="screen"]');
+      for (var s = 0; s < se.length; s++) {
+        var ss = se[s].getAttribute('src') || '';
+        if (ss.indexOf(oid) > -1) { var em = ss.match(/ext=([^&]+)/); if (em) { extParam = safeDecode(em[1]); break; } }
       }
 
-      // 从 data name 生成名称
-      if (!name) name = '课件_' + (list.length + 1);
-      if (type && !name.toLowerCase().endsWith('.' + type)) name = name + '.' + type;
-
-      // 尝试找对应的 screen/file iframe 获取 ext 参数
-      if (oid) {
-        var screenFrames = doc.querySelectorAll('iframe[src*="screen/file"][src*="' + oid + '"]');
-        for (var s = 0; s < screenFrames.length; s++) {
-          var sfSrc = screenFrames[s].src || '';
-          var em = sfSrc.match(/ext=([^&]+)/);
-          if (em) { extParam = decodeURIComponent(em[1]); break; }
-        }
-        // 也尝试从当前页面或主 iframe 的 iframe 中找
-        if (!extParam) {
-          var allScreenFrames = document.querySelectorAll('iframe[src*="screen/file"]');
-          for (var as = 0; as < allScreenFrames.length; as++) {
-            var asSrc = allScreenFrames[as].src || '';
-            if (asSrc.indexOf(oid) > -1) {
-              var em2 = asSrc.match(/ext=([^&]+)/);
-              if (em2) { extParam = decodeURIComponent(em2[1]); break; }
-            }
-          }
-        }
-        // 如果还是没找到 ext，构造一个（用于视频等无 screen/file 的文件）
-        if (!extParam && p.cid && p.cl) {
-          // ext = {"_from_":"courseId_classId_userId_enc"}
-          // 尝试从页面获取 userId 和 enc
-          var userId = '';
-          var enc = '';
-          document.querySelectorAll('input[type="hidden"]').forEach(function (inp) {
-            var id = (inp.id || inp.name || '').toLowerCase();
-            if (id === 'userid') userId = inp.value;
-          });
-          // 从 URL 获取 enc
-          var encMatch = location.href.match(/[?&]enc=([^&]+)/);
-          if (encMatch) enc = encMatch[1];
-          if (!enc) {
-            var encMatch2 = (parentIframe && parentIframe.src || '').match(/enc=([^&]+)/);
-            if (encMatch2) enc = encMatch2[1];
-          }
-          if (userId && enc) {
-            extParam = JSON.stringify({ _from_: p.cid + '_' + p.cl + '_' + userId + '_' + enc });
-          }
-        }
-      }
-
-      list.push({
-        n: name,
-        t: type,
-        did: '0',
-        oid: oid,
-        dis: true,
-        ext: extParam
-      });
+      list.push({ n: n, t: type, did: '0', oid: oid, dis: true, ext: extParam });
     }
+  }
+
+  function tryParseData(s) {
+    try { return JSON.parse(s); } catch (e) { return null; }
   }
 
   // 提取章节名称
   function extractChapterName() {
-    // 从左侧目录高亮项
     var sel = document.querySelector('.catalog_section .current, [class*="chapter_item"].current, [class*="chapter"][class*="active"], .chapterName_current');
     if (sel) return cleanChapterName(sel.textContent);
-
-    // 从页面标题
     var h2 = document.querySelector('h2');
     if (h2) return cleanChapterName(h2.textContent);
-
-    // 从 URL 参数
     var cm = location.href.match(/chapterId=(\d+)/);
     if (cm) return '章节_' + cm[1];
-
     return '';
   }
 
   function cleanChapterName(txt) {
-    // 过滤通用占位文本
     var generic = ['章节详情', '学生学习页面', '正文', '课程'];
     var cleaned = (txt || '').replace(/^[\d.\s]+/, '').replace(/\s+/g, ' ').trim();
     if (generic.indexOf(cleaned) > -1 || cleaned.length < 2) return '';
@@ -305,6 +280,10 @@
     d = scanDataPageLegacy(); if (d) return d;
     d = scanCoursePage();  if (d) return d;
     return null;
+  }
+
+  function hasAnyFileNodes() {
+    return !!(document.querySelector('.dataBody_td[objectId], .dataBody_td[objectid], [onclick*="toOpen"], [data*="objectid"], [objectid], iframe[name="frame_content-zl"]'));
   }
 
   // ====== UI 构建 ======
@@ -374,7 +353,6 @@
 
     // 文件列表事件委托
     $('__cxL').addEventListener('click', function (e) {
-      // 让 checkbox 原生处理 + change 事件同步
       if (e.target.tagName === 'INPUT' && e.target.type === 'checkbox') return;
       var row = e.target.closest('[data-i]');
       if (!row) return;
@@ -400,7 +378,6 @@
     show = !show;
     var pnl = $('__cxP'), flt = $('__cxF');
     if (!pnl || !flt) return;
-    // 先读取按钮坐标（隐藏元素返回全零）
     var r = flt.getBoundingClientRect();
     pnl.style.display = show ? 'flex' : 'none';
     flt.style.display = show ? 'none' : 'flex';
@@ -424,11 +401,10 @@
   function render() {
     var lst = $('__cxL');
     if (!lst) return;
-    var icons = { pdf: '📄', pptx: '📊', ppt: '📊', doc: '📝', docx: '📝', mp4: '🎬', mp3: '🎵', m4a: '🎵', flv: '🎬', png: '🖼', jpg: '🖼', jpeg: '🖼' };
+    var icons = { pdf: '📄', pptx: '📊', ppt: '📊', doc: '📝', docx: '📝', xls: '📊', xlsx: '📊', mp4: '🎬', mp3: '🎵', m4a: '🎵', flv: '🎬', png: '🖼', jpg: '🖼', jpeg: '🖼' };
     var h = '';
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
-      // 确保 checkbox 直接可见（不用 label 包裹导致样式问题）
       h += '<div class="cx-row ' + (f.dis ? 'cx-lk' : 'cx-ok') + '" data-i="' + i + '">' +
         '<input type="checkbox" class="cx-cb" ' + (sel[i] ? 'checked' : '') + '>' +
         '<span class="cx-ico">' + (icons[f.t] || '📎') + '</span>' +
@@ -474,11 +450,9 @@
     chrome.runtime.sendMessage(null, {
       action: 'dl',
       files: list.map(function (f) {
-        var name = f.n;
-        if (f.chapter && f.chapter.trim()) name = f.chapter + (f.t ? '.' + f.t : '');
-        return { n: name, t: f.t, did: f.did, oid: f.oid, dis: f.dis, ext: f.ext || '' };
+        return { n: f.n, t: f.t, did: f.did, oid: f.oid, dis: f.dis, ext: f.ext || '' };
       }),
-      params: { cpi: params.cpi, cid: params.cid, cl: params.cl, ref: location.href }
+      params: { cpi: params.cpi, cid: params.cid, cl: params.cl, enc: params.enc, ref: location.href }
     });
   }
 
@@ -516,13 +490,15 @@
     var d = scan();
     if (d && d.list.length > 0) {
       params = d.p;
-      // 保留旧选择（按 oid 匹配）
       var old = {};
       for (var i = 0; i < files.length; i++) old[files[i].oid] = !!sel[i];
       files = d.list;
       sel = {};
       for (var i = 0; i < files.length; i++) sel[i] = old[files[i].oid] || false;
       render();
+    } else if (files.length > 0 && !hasAnyFileNodes()) {
+      // SPA 无刷新切换且新内容里确实没有任何文件节点 → 清空旧列表
+      files = []; sel = {}; render();
     }
   }
 
@@ -533,7 +509,7 @@
     buildUI();
     poll();
     setInterval(poll, 2000);
-    console.log('[CX] v7.0 ready — url:', location.href);
+    console.log('[CX] v7.1 ready — url:', location.href);
   }
 
   if (document.readyState === 'complete' || document.readyState === 'interactive') boot();
