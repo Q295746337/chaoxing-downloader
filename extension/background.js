@@ -1,21 +1,20 @@
 // ============================================================
-// 超星课件下载助手 v7.1 — Background Service Worker
-// 多级 fallback：直链 → 预览解析（签名 d0 直链 → 原文件 → PDF 渲染版 → sv 变体）
-// 关键修复：
-//   * 所有 fetch 显式带 credentials:'include'（MV3 默认不带登录 Cookie）
-//   * 提取预览页内嵌的签名下载直链 d0.cldisk.com/download/{oid}?at_/ak_/ad_
-//   * 逐候选校验 HTTP 状态与 Content-Type，选第一个真实文件
-//   * 对需要 Referer 的直链：由 SW 自行 fetch 字节后用 data: URL 落盘
-//     （chrome.downloads.download 无法设置 Referer 请求头）
+// 超星课件下载助手 v7.2 — Background Service Worker
+// 多级 fallback：直链 → 预览解析 → 视频重定向地址
+// 大文件由 offscreen 文档流式写入 OPFS，再由浏览器落盘。
 // ============================================================
 
 var C = console.log.bind(console, '[CX BG]');
+var offscreenCreating = null;
 
 // ====== 网络工具 ======
 // 与普通 fetch 的区别：带上登录 Cookie，且可设置 Referer（扩展有 host 权限时可设）
-function httpGet(url, referer) {
+function httpGet(url, referer, extraHeaders) {
   var headers = { 'X-Requested-With': 'XMLHttpRequest' };
   if (referer) headers['Referer'] = referer;
+  if (extraHeaders) {
+    Object.keys(extraHeaders).forEach(function (key) { headers[key] = extraHeaders[key]; });
+  }
   // 平台返回的文件直链常是 http://（如 ananas/status 的 download 字段、d0.cldisk 签名链接）。
   // 扩展 SW 是安全上下文，直接 fetch http:// 会被浏览器按混合内容拦截 → 一律升级为 https://。
   url = (url || '').replace(/^http:\/\//i, 'https://');
@@ -52,6 +51,12 @@ function extractSignedDownloadUrl(html) {
   m = html.match(/https:\/\/d\d+\.cldisk\.com\/download\/[a-f0-9]{32}\?[A-Za-z0-9_=&%.%\-]*/i);
   if (m) return htmlDecode(m[0]);
   return null;
+}
+
+function extractVideoRedirectUrl(html) {
+  var text = (html || '').replace(/\\\//g, '/');
+  var m = text.match(/https:\/\/pan-yz\.chaoxing\.com\/api\/v2\/media\/redirectVideoUrl\.mp4\?[^"'\\\s<>]+/i);
+  return m ? htmlDecode(m[0]) : null;
 }
 
 // ====== 提取 CDN 前缀（缩略图 URL 等） ======
@@ -103,20 +108,28 @@ function buildCdnCandidates(cdn, oid, ext) {
   return out;
 }
 
-// 候选校验：统一取到字节后以 data: URL 中继。
-// 原因：chrome.downloads 无法设置 Referer，而文件直链无 Referer 会被 CDN 403；
-//       若把“不带 Referer 恰好成功”的 URL 直接交给 chrome.downloads，会因为
-//       CDN 时灵时不灵的鉴权偶发下到 403 错误页。所以一律由 SW fetch 中继字节。
+function parseTotalSize(response) {
+  var range = response.headers.get('content-range') || '';
+  var m = range.match(/\/(\d+)$/);
+  if (m) return parseInt(m[1], 10);
+  var len = response.headers.get('content-length');
+  return len ? parseInt(len, 10) : 0;
+}
+
 async function verifyCandidate(url, ref) {
-  // 1) 带 Referer（文件直链需要）
-  if (ref) {
-    var r = await httpGet(url, ref);
-    if (isFileResponse(r)) return { dataUrl: await toDataUrl(r), mime: r.headers.get('content-type') || 'application/octet-stream' };
-  }
-  // 2) 回退：不带 Referer（某些静态路径/缩略图无需 Referer）
-  var r2 = await httpGet(url);
-  if (isFileResponse(r2)) return { dataUrl: await toDataUrl(r2), mime: r2.headers.get('content-type') || 'application/octet-stream' };
-  return null;
+  var r = await httpGet(url, ref, { 'Range': 'bytes=0-0' });
+  var ok = isFileResponse(r);
+  var result = {
+    url: r.url || (url || '').replace(/^http:\/\//i, 'https://'),
+    mime: r.headers.get('content-type') || 'application/octet-stream',
+    size: parseTotalSize(r),
+    status: r.status
+  };
+  try {
+    if (r.body && !r.bodyUsed) await r.body.cancel();
+  } catch (e) {}
+  if (!ok) throw Error('HTTP ' + r.status + ' ' + result.mime);
+  return result;
 }
 
 // 响应字节 → base64 data URL
@@ -135,11 +148,12 @@ async function toDataUrl(r) {
 // ====== 从“预览页 HTML”中解析并校验出可下载结果（资料页 & 课程页共用） ======
 async function resolveFromPreviewHtml(html, oid, ext, ref) {
   var signed = extractSignedDownloadUrl(html);
+  var video = extractVideoRedirectUrl(html);
   var cdn = extractCdnPrefix(html, oid);
 
-  // 按优先级排列：签名直链（原始文件） > CDN 直链（PDF 渲染版等）
   var ordered = [];
   if (signed) ordered.push(signed);
+  if (video) ordered.push(video);
   if (cdn) ordered = ordered.concat(buildCdnCandidates(cdn, oid, ext));
 
   if (!ordered.length) throw Error('preview page has no download URL');
@@ -149,10 +163,6 @@ async function resolveFromPreviewHtml(html, oid, ext, ref) {
     try {
       var hit = await verifyCandidate(ordered[i], ref);
       if (hit) {
-        if (hit.dataUrl && i > 0) {
-          // 说明第一优先(签名)不可直链、但 CDN 候选可直链——已由 verify 内部决定
-          // （此分支实际不会触发，保留语义清晰）
-        }
         return hit;
       }
     } catch (e) {
@@ -241,11 +251,7 @@ async function resolveOne(file, params) {
     try {
       var du = 'https://mooc1.chaoxing.com/coursedata/downloadData'
         + '?dataId=' + file.did + '&classId=' + params.cl + '&cpi=' + params.cpi + '&courseId=' + params.cid + '&ut=s';
-      var dr = await httpGet(du, params.ref || 'https://mooc2-ans.chaoxing.com/');
-      if (isFileResponse(dr)) {
-        // 字节已到手，改用 data: URL 中继落盘（chrome.downloads 无法带 Referer，直接下会把 403 当成文件）
-        return { dataUrl: await toDataUrl(dr), mime: dr.headers.get('content-type') || 'application/octet-stream' };
-      }
+      return await verifyCandidate(du, params.ref || 'https://mooc2-ans.chaoxing.com/');
     } catch (e) { /* 落入预览解析 */ }
   }
 
@@ -254,13 +260,122 @@ async function resolveOne(file, params) {
 }
 
 // ====== 执行下载 ======
-async function executeDownload(resolved, file) {
+function safeFileName(file) {
   var safe = (file.n || 'file').replace(/[\\/:*?"<>|]/g, '_');
   var ext = (file.t || '').toLowerCase();
   if (ext && safe.toLowerCase().indexOf('.' + ext) === -1) {
     safe = safe + '.' + ext;
   }
+  return safe;
+}
 
+async function ensureOffscreenDocument() {
+  var url = chrome.runtime.getURL('offscreen.html');
+  if (chrome.runtime.getContexts) {
+    var contexts = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [url]
+    });
+    if (contexts.length) return;
+  } else if (chrome.offscreen.hasDocument && await chrome.offscreen.hasDocument()) {
+    return;
+  }
+  if (!offscreenCreating) {
+    offscreenCreating = chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['BLOBS'],
+      justification: '将大文件流式写入临时文件并交给浏览器下载'
+    }).finally(function () { offscreenCreating = null; });
+  }
+  await offscreenCreating;
+}
+
+function sendOffscreenMessage(message) {
+  return new Promise(function (resolve, reject) {
+    chrome.runtime.sendMessage(message, function (response) {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message || 'Offscreen document unavailable'));
+        return;
+      }
+      if (!response || !response.ok) {
+        reject(new Error((response && response.error) || 'Streaming download failed'));
+        return;
+      }
+      resolve(response);
+    });
+  });
+}
+
+function waitForBrowserDownload(id) {
+  return new Promise(function (resolve, reject) {
+    var timer = setInterval(function () {
+      chrome.downloads.search({ id: id }, function (items) {
+        if (chrome.runtime.lastError) {
+          clearInterval(timer);
+          reject(new Error(chrome.runtime.lastError.message || 'Download state unavailable'));
+          return;
+        }
+        var item = items && items[0];
+        if (!item) {
+          clearInterval(timer);
+          reject(new Error('Download task not found'));
+          return;
+        }
+        if (item.state === 'complete') {
+          clearInterval(timer);
+          resolve(item);
+        } else if (item.state === 'interrupted') {
+          clearInterval(timer);
+          reject(new Error(item.error || '浏览器保存文件失败'));
+        }
+      });
+    }, 300);
+  });
+}
+
+async function relayThroughOffscreen(resolved, file) {
+  var safe = safeFileName(file);
+  var prepared = await sendOffscreenMessage({
+    target: 'cx-offscreen',
+    action: 'prepare',
+    url: resolved.url,
+    filename: safe,
+    mime: resolved.mime || ''
+  });
+  var downloadId = null;
+  try {
+    downloadId = await new Promise(function (resolve, reject) {
+      chrome.downloads.download({
+        url: prepared.blobUrl,
+        filename: safe,
+        saveAs: false,
+        conflictAction: 'uniquify'
+      }, function (id) {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message || '浏览器拒绝保存文件'));
+          return;
+        }
+        resolve(id);
+      });
+    });
+    var item = await waitForBrowserDownload(downloadId);
+    return { ok: true, id: item.id, size: prepared.size };
+  } finally {
+    sendOffscreenMessage({
+      target: 'cx-offscreen',
+      action: 'cleanup',
+      token: prepared.token
+    }).catch(function () {});
+  }
+}
+
+async function executeDownload(resolved, file) {
+  var safe = safeFileName(file);
+  if (!resolved.dataUrl) {
+    await ensureOffscreenDocument();
+    var relayed = await relayThroughOffscreen(resolved, file);
+    return { ok: true, name: safe, id: relayed.id };
+  }
   var opts = {
     filename: safe,
     saveAs: false,
@@ -300,6 +415,11 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
 
 async function processFiles(files, params, tabId) {
   var total = files.length, ok = 0, fail = 0;
+  files.sort(function (a, b) {
+    var av = (a.t || '').toLowerCase() === 'mp4' ? 1 : 0;
+    var bv = (b.t || '').toLowerCase() === 'mp4' ? 1 : 0;
+    return av - bv;
+  });
 
   for (var j = 0; j < files.length; j++) {
     var f = files[j];

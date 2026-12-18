@@ -1,5 +1,5 @@
 // ================================================================
-// 超星课件下载助手 v7.1 — Content Script
+// 超星课件下载助手 v7.2 — Content Script
 // 全页面兼容（新版 dataBody_td 资料页 + 旧版资料页 + 课程学习页）
 // 关键修复：
 //   * 适配 2026 新版资料页 DOM：<ul class="dataBody_td" type id dataName objectId>
@@ -24,7 +24,7 @@
   }
   function isVideoType(t) {
     t = (t || '').toLowerCase();
-    return ['mp4', 'mp3', 'm4a', 'flv', 'wmv', 'mov', 'avi', 'wav', 'mkv', 'webm', 'aac', 'ogg', 'm4v'].indexOf(t) > -1;
+    return ['mp3', 'm4a', 'flv', 'wmv', 'mov', 'avi', 'wav', 'mkv', 'webm', 'aac', 'ogg', 'm4v'].indexOf(t) > -1;
   }
 
   // ====== 提取参数 ======
@@ -444,6 +444,11 @@
     var list = [];
     for (var i = 0; i < files.length; i++) if (sel[i]) list.push(files[i]);
     if (!list.length) return;
+    list.sort(function (a, b) {
+      var av = (a.t || '').toLowerCase() === 'mp4' ? 1 : 0;
+      var bv = (b.t || '').toLowerCase() === 'mp4' ? 1 : 0;
+      return av - bv;
+    });
     busy = true; render();
     $('__cxSt').textContent = '⏳ 共 ' + list.length + ' 文件...'; $('__cxSt').className = 'cx-st';
 
@@ -509,7 +514,7 @@
     buildUI();
     poll();
     setInterval(poll, 2000);
-    console.log('[CX] v7.1 ready — url:', location.href);
+    console.log('[CX] v7.2 ready — url:', location.href);
   }
 
   if (document.readyState === 'complete' || document.readyState === 'interactive') boot();
